@@ -397,11 +397,11 @@ func (a *Assessor) Assess(ctx context.Context, rec *recipe.RecipeResult) (*Asses
 }
 
 // matchScans attaches each scan to every image whose digest it records,
-// whether the index's or one of its platform manifests'. A scan matching none
-// is attached to the images without a digest whose reference it was given,
-// which then take the digest the scan records. A node-provided image matches by
-// digest only: nothing else ties a scan to the node's copy. It returns the scans
-// that match no image, without their findings.
+// whether the index's or one of its platform manifests', and to every image
+// without a digest whose reference it was given, which then takes the digest
+// the scan records. A node-provided image matches by digest only: nothing else
+// ties a scan to the node's copy. It returns the scans that match no image,
+// without their findings.
 func matchScans(images []Image, scans []*Scan) []Scan {
 	var unmatched []Scan
 	for _, s := range scans {
@@ -413,17 +413,15 @@ func matchScans(images []Image, scans []*Scan) []Scan {
 				matched = true
 			}
 		}
-		if !matched {
-			for i := range images {
-				if images[i].NodeProvided || images[i].Digest != "" || !sameReference(images[i].Reference, s.Reference) {
-					continue
-				}
-				images[i].Scans = append(images[i].Scans, matchedScan(s, MatchedByReference))
-				if d := scanDigest(s); d != "" {
-					images[i].Digest, images[i].DigestSource = d, DigestSourceScan
-				}
-				matched = true
+		for i := range images {
+			if images[i].NodeProvided || images[i].Digest != "" || !sameReference(images[i].Reference, s.Reference) {
+				continue
 			}
+			images[i].Scans = append(images[i].Scans, matchedScan(s, MatchedByReference))
+			if d := scanDigest(s); d != "" {
+				images[i].Digest, images[i].DigestSource = d, DigestSourceScan
+			}
+			matched = true
 		}
 		if !matched {
 			u := *s
@@ -516,13 +514,12 @@ func sameReference(a, b string) bool {
 	return na.String() == nb.String()
 }
 
-// unscannedPlatforms returns the required platforms no scan of img covers. A
-// scan of a variant covers its platform.
+// unscannedPlatforms returns the required platforms no scan of img covers.
 func unscannedPlatforms(img Image) []string {
 	var out []string
 	for _, want := range img.RequiredPlatforms {
 		covered := slices.ContainsFunc(img.Scans, func(s Scan) bool {
-			return slices.ContainsFunc(creditedPlatforms(img, s), func(p string) bool { return samePlatform(p, want) })
+			return slices.ContainsFunc(creditedPlatforms(img, s), func(p string) bool { return coversPlatform(p, want) })
 		})
 		if !covered {
 			out = append(out, want)
@@ -551,10 +548,16 @@ func creditedPlatforms(img Image, s Scan) []string {
 	return out
 }
 
-// samePlatform reports whether a and b name one platform, a variant matching
-// the platform it refines.
+// coversPlatform reports whether p is want or a variant of it: linux/arm64/v8
+// covers linux/arm64, but linux/arm64 does not cover linux/arm64/v8.
+func coversPlatform(p, want string) bool {
+	return p == want || strings.HasPrefix(p, want+"/")
+}
+
+// samePlatform reports whether a and b can name one platform, either of them
+// leaving out the variant the other gives.
 func samePlatform(a, b string) bool {
-	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/")
+	return coversPlatform(a, b) || coversPlatform(b, a)
 }
 
 // scanProblems says, for each scan of img whose manifest is checked against
@@ -801,8 +804,7 @@ func withDigest(ref, d string) (string, error) {
 }
 
 // missingPlatforms returns the required platforms img does not publish, or
-// none when its platforms were not read. A variant satisfies its platform:
-// linux/arm64/v8 publishes linux/arm64.
+// none when its platforms were not read.
 func missingPlatforms(img Image) []string {
 	if img.Platforms == nil {
 		return nil
@@ -810,7 +812,7 @@ func missingPlatforms(img Image) []string {
 	var missing []string
 	for _, want := range img.RequiredPlatforms {
 		published := slices.ContainsFunc(img.Platforms, func(p oci.ImagePlatform) bool {
-			return p.Platform == want || strings.HasPrefix(p.Platform, want+"/")
+			return coversPlatform(p.Platform, want)
 		})
 		if !published {
 			missing = append(missing, want)

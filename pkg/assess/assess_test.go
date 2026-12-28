@@ -496,6 +496,73 @@ func TestAssessMatchesScanByPlatformManifest(t *testing.T) {
 	}
 }
 
+// A scan is matched to the image without a digest whose reference it was given,
+// even when another image already took it by digest (#4618).
+func TestAssessMatchesScanByReference(t *testing.T) {
+	const (
+		scanned = "registry.example/private:v1"
+		other   = "mirror.example/tool:v1"
+	)
+	never := []mirror.ImageUse{{Source: mirror.SourceManifest, ImageUse: bom.ImageUse{Kind: "DaemonSet", PullPolicy: "Never"}}}
+	scan := &Scan{Name: "private.json", Scanner: "grype", Reference: scanned,
+		RepoDigests: []string{"registry.example/private@" + indexDigest}, ManifestDigest: amdManifest, Platform: "linux/amd64"}
+	tests := []struct {
+		name          string
+		digests       map[string]string // the registry's; the lookup of any other reference fails
+		uses          []mirror.ImageUse // of the scanned reference
+		wantOther     []string
+		wantScanned   []string
+		wantDigest    string
+		wantDigestSrc string
+	}{
+		{"no image has a digest", nil, nil,
+			nil, []string{MatchedByReference}, indexDigest, DigestSourceScan},
+		{"another image has the digest", map[string]string{other: indexDigest}, nil,
+			[]string{MatchedByDigest}, []string{MatchedByReference}, indexDigest, DigestSourceScan},
+		{"both images have the digest", map[string]string{other: indexDigest, scanned: indexDigest}, nil,
+			[]string{MatchedByDigest}, []string{MatchedByDigest}, indexDigest, DigestSourceRegistry},
+		{"the scanned image has another digest", map[string]string{other: indexDigest, scanned: pinnedDigest}, nil,
+			[]string{MatchedByDigest}, nil, pinnedDigest, DigestSourceRegistry},
+		{"the scanned image is node-provided", map[string]string{other: indexDigest}, never,
+			[]string{MatchedByDigest}, nil, "", ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			list := &mirror.MirrorList{Components: []mirror.ComponentImages{{
+				Component: "cert-manager", Type: "helm", Images: []string{other, scanned},
+				Uses: map[string][]mirror.ImageUse{scanned: tt.uses},
+			}}}
+			res := &fakeResolver{digests: tt.digests, platforms: map[string][]oci.ImagePlatform{
+				indexDigest: {{Platform: "linux/amd64", Digest: amdManifest}}}}
+			got, err := newTestAssessor(fakeDiscoverer{list: list}, res, WithScans(scan)).Assess(context.Background(), gb300Recipe())
+			if err != nil {
+				t.Fatalf("Assess: %v", err)
+			}
+			img := imageByRef(t, got, scanned)
+			if by := matchedBy(img); !slices.Equal(by, tt.wantScanned) {
+				t.Errorf("%s matched by %v, want %v", scanned, by, tt.wantScanned)
+			}
+			if img.Digest != tt.wantDigest || img.DigestSource != tt.wantDigestSrc {
+				t.Errorf("%s digest = %q from %q, want %q from %q", scanned, img.Digest, img.DigestSource, tt.wantDigest, tt.wantDigestSrc)
+			}
+			if by := matchedBy(imageByRef(t, got, other)); !slices.Equal(by, tt.wantOther) {
+				t.Errorf("%s matched by %v, want %v", other, by, tt.wantOther)
+			}
+			if len(got.UnmatchedScans) != 0 {
+				t.Errorf("unmatched = %+v, want none", got.UnmatchedScans)
+			}
+		})
+	}
+}
+
+func matchedBy(img Image) []string {
+	by := make([]string, 0, len(img.Scans))
+	for _, s := range img.Scans {
+		by = append(by, s.MatchedBy)
+	}
+	return by
+}
+
 // Without scan input the assessment is an inventory: nothing is counted as
 // unscanned.
 func TestAssessWithoutScans(t *testing.T) {
@@ -535,6 +602,12 @@ func TestAssessScanCoversOnlyTheManifestItRead(t *testing.T) {
 			wantUnscanned: []string{"linux/amd64"},
 		},
 		{
+			name: "label names a variant the index leaves out",
+			scan: &Scan{Name: "arm.json", Scanner: "grype", RepoDigests: []string{kubectlRepoDigs},
+				ManifestDigest: kubectlArm64, Platform: "linux/arm64/v8"},
+			wantUnscanned: []string{"linux/amd64"},
+		},
+		{
 			name: "manifest is not one of the index's",
 			scan: &Scan{Name: "other.json", Scanner: "grype", RepoDigests: []string{kubectlRepoDigs},
 				ManifestDigest: pinnedDigest, Platform: "linux/arm64"},
@@ -566,6 +639,83 @@ func TestAssessScanCoversOnlyTheManifestItRead(t *testing.T) {
 				t.Errorf("problems = %q, want one containing %q", problems, tt.wantProblem)
 			}
 		})
+	}
+}
+
+// A scan of a variant covers its platform, but a scan of the platform does not
+// cover its variants (#4618). That holds for the platform whose manifest the
+// scan read and, before the image's platforms are known, for its label.
+func TestAssessScanCoverageOfVariants(t *testing.T) {
+	manifests := map[string]string{
+		"linux/arm":    "sha256:" + strings.Repeat("a", 64),
+		"linux/arm/v6": "sha256:" + strings.Repeat("b", 64),
+		"linux/arm/v7": "sha256:" + strings.Repeat("c", 64),
+		"linux/arm64":  "sha256:" + strings.Repeat("d", 64),
+	}
+	published := make([]oci.ImagePlatform, 0, len(manifests))
+	for platform, d := range manifests {
+		published = append(published, oci.ImagePlatform{Platform: platform, Digest: d})
+	}
+	tests := []struct {
+		name     string
+		scanned  string
+		required string
+		covered  bool
+	}{
+		{"platform covers itself", "linux/arm", "linux/arm", true},
+		{"variant covers itself", "linux/arm/v7", "linux/arm/v7", true},
+		{"variant covers its platform", "linux/arm/v7", "linux/arm", true},
+		{"platform does not cover its variant", "linux/arm", "linux/arm/v7", false},
+		{"variant does not cover another variant", "linux/arm/v6", "linux/arm/v7", false},
+		{"arm64 is not a variant of arm", "linux/arm64", "linux/arm", false},
+	}
+	for _, source := range []struct {
+		name      string
+		platforms map[string][]oci.ImagePlatform
+	}{
+		{"by manifest", map[string][]oci.ImagePlatform{kubectlIndex: published}},
+		{"by label", nil},
+	} {
+		for _, tt := range tests {
+			t.Run(source.name+"/"+tt.name, func(t *testing.T) {
+				list, res, _ := scanSetup(t)
+				res.platforms = source.platforms
+				scan := &Scan{Name: "scan.json", Scanner: "grype", RepoDigests: []string{kubectlRepoDigs},
+					ManifestDigest: manifests[tt.scanned], Platform: tt.scanned}
+				got, err := newTestAssessor(fakeDiscoverer{list: list}, res, WithScans(scan), WithPlatforms(tt.required)).
+					Assess(context.Background(), gb300Recipe())
+				if err != nil {
+					t.Fatalf("Assess: %v", err)
+				}
+				var want []string
+				if !tt.covered {
+					want = []string{tt.required}
+				}
+				if unscanned := imageByRef(t, got, kubectlRef).UnscannedPlatforms; !slices.Equal(unscanned, want) {
+					t.Errorf("unscanned = %v after a scan of %s, want %v", unscanned, tt.scanned, want)
+				}
+			})
+		}
+	}
+}
+
+// An image that publishes a variant publishes its platform, but one that
+// publishes the platform does not publish its variants.
+func TestMissingPlatforms(t *testing.T) {
+	for _, tt := range []struct {
+		published string
+		required  string
+		missing   bool
+	}{
+		{"linux/arm64", "linux/arm64", false},
+		{"linux/arm64/v8", "linux/arm64", false},
+		{"linux/arm", "linux/arm/v7", true},
+		{"linux/arm64", "linux/arm", true},
+	} {
+		got := missingPlatforms(Image{RequiredPlatforms: []string{tt.required}, Platforms: []oci.ImagePlatform{{Platform: tt.published}}})
+		if slices.Contains(got, tt.required) != tt.missing {
+			t.Errorf("publishing %s, missing = %v; want %s missing: %v", tt.published, got, tt.required, tt.missing)
+		}
 	}
 }
 

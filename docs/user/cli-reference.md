@@ -4301,14 +4301,16 @@ for one image platform. `--scan-results` takes files and directories; a
 directory's `*.json` files are read in name order, without descending. A file
 is refused when it exceeds 512 MiB, does not decode, scans anything but a
 container image, or names no image digest. A scan matches every recipe image
-whose index or platform manifest digest it records. A scan that matches none
-of them is matched to an image without a digest whose reference it was given,
-unless that image is node-provided, and the image takes the digest the scan
+whose index or platform manifest digest it records. It also matches every image
+without a digest whose reference it was given, unless that image is
+node-provided, and the image takes the digest the scan
 records (`digestSource: scan`, as the
 registry served it when scanned). A scan covers the platform whose manifest it
 read: once the image's platform manifests are known, the scan's manifest digest
 decides the platform, not its label, and a scan of a manifest the image does not
 publish covers none, with the mismatch listed under the image's `problems`.
+A scan of a variant covers its platform, as `linux/arm64/v8` covers
+`linux/arm64`, but a scan of the platform does not cover its variants.
 Matches the scanner suppressed stay in the report with their reasons. Findings
 below `--min-severity` (`high` by default) are left out of the report, which
 records the threshold as `minSeverity`. Each scan's `counts` still cover every
